@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -72,11 +73,27 @@ func main() {
 	fmt.Printf("svg: %.60s... len=%d\n", gr.SVG, len(gr.SVG))
 
 	var pr struct {
+		Path      string `json:"path"`
 		PNGBase64 string `json:"pngBase64"`
 		Size      int    `json:"size"`
 	}
 	call("export_icon_png", map[string]any{"set": "go", "name": "GoZap", "size": 64}, &pr)
 	fmt.Printf("png: size=%d base64len=%d\n", pr.Size, len(pr.PNGBase64))
+
+	// Export to a directory via the path parameter: file must exist on disk.
+	outDir, err := os.MkdirTemp("", "mcpsmoke-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tempdir:", err)
+		os.Exit(1)
+	}
+	defer os.RemoveAll(outDir)
+	call("export_icon_png", map[string]any{"set": "go", "name": "GoZap", "size": 64, "path": outDir}, &pr)
+	fi, err := os.Stat(pr.Path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "export file:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("png file: %s size=%d bytes=%d\n", pr.Path, pr.Size, fi.Size())
 
 	// Iconify-sourced set: search within it and rasterize one icon.
 	var sir struct {
@@ -90,6 +107,15 @@ func main() {
 	fmt.Printf("search solar home: total=%d first=%s/%s\n", sir.Total, sir.Icons[0].Set, sir.Icons[0].Name)
 	call("export_icon_png", map[string]any{"set": "solar", "name": sir.Icons[0].Name, "size": 64}, &pr)
 	fmt.Printf("png solar: size=%d base64len=%d\n", pr.Size, len(pr.PNGBase64))
+
+	// Export to an explicit file path with a missing parent directory.
+	explicit := filepath.Join(outDir, "nested", "beer.png")
+	call("export_icon_png", map[string]any{"set": "fa6", "name": "FaBeer", "path": explicit}, &pr)
+	if _, err := os.Stat(explicit); err != nil {
+		fmt.Fprintln(os.Stderr, "export explicit:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("png file: %s size=%d\n", pr.Path, pr.Size)
 
 	var ls struct {
 		Version string `json:"version"`

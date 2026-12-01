@@ -1,6 +1,6 @@
 // Package mcp serves the icon library over the Model Context Protocol:
 // listing icon sets, searching icons, and reading or exporting a single
-// icon's SVG/PNG. All tools are read-only.
+// icon's SVG/PNG to base64 or directly to a file path.
 package mcp
 
 import (
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -63,12 +64,13 @@ var ToolsDoc = []ToolDoc{
 	},
 	{
 		Name: "export_icon_png",
-		Desc: "把图标渲染为 PNG 并以 base64 返回，可指定像素尺寸（默认 256）与颜色。",
+		Desc: "把图标渲染为 PNG：传 path 时直接导出到指定文件路径或目录并返回文件绝对路径，不传时以 base64 返回。可指定像素尺寸（默认 256）与颜色。",
 		Params: []ParamDoc{
 			{Name: "set", Desc: "图标集 id，如 fa6"},
 			{Name: "name", Desc: "图标名，如 FaBeer"},
 			{Name: "size", Desc: "可选，PNG 像素尺寸，默认 256"},
 			{Name: "color", Desc: "可选，CSS 颜色，如 #ff0000"},
+			{Name: "path", Desc: "可选，导出文件路径或目录。目录（或以路径分隔符结尾）时自动命名为 set_name_size.png；无扩展名时补 .png；父目录不存在会自动创建"},
 		},
 	},
 }
@@ -95,7 +97,7 @@ func New(ds *dataset.Dataset) *mcp.Server {
 
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "export_icon_png",
-		Description: "把图标渲染为 PNG 并以 base64 返回，可指定像素尺寸（默认 256）与颜色。",
+		Description: "把图标渲染为 PNG：传 path 时直接导出到指定文件路径或目录并返回文件绝对路径，不传时以 base64 返回。可指定像素尺寸（默认 256）与颜色。",
 	}, exportIconPNG(ds))
 
 	return server
@@ -117,10 +119,10 @@ type sourceSummary struct {
 }
 
 type listSetsResult struct {
-	Version string           `json:"version" jsonschema:"react-icons 数据版本，如 5.7.0"`
-	Sources []sourceSummary  `json:"sources" jsonschema:"全部数据来源及版本"`
-	Total   int              `json:"total" jsonschema:"全部图标总数"`
-	Sets    []setSummary     `json:"sets" jsonschema:"图标集列表"`
+	Version string          `json:"version" jsonschema:"react-icons 数据版本，如 5.7.0"`
+	Sources []sourceSummary `json:"sources" jsonschema:"全部数据来源及版本"`
+	Total   int             `json:"total" jsonschema:"全部图标总数"`
+	Sets    []setSummary    `json:"sets" jsonschema:"图标集列表"`
 }
 
 func listSets(ds *dataset.Dataset) func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, listSetsResult, error) {
@@ -217,10 +219,12 @@ type exportIconPNGArgs struct {
 	Name  string `json:"name" jsonschema:"图标名，如 FaBeer"`
 	Size  int    `json:"size,omitempty" jsonschema:"可选，PNG 像素尺寸，默认 256"`
 	Color string `json:"color,omitempty" jsonschema:"可选，CSS 颜色，如 #ff0000"`
+	Path  string `json:"path,omitempty" jsonschema:"可选，导出文件路径或目录。目录（或以路径分隔符结尾）时自动命名为 set_name_size.png；无扩展名时补 .png；父目录不存在会自动创建"`
 }
 
 type exportIconPNGResult struct {
-	PNGBase64 string `json:"pngBase64" jsonschema:"PNG 文件内容的 base64 编码"`
+	Path      string `json:"path,omitempty" jsonschema:"导出文件的绝对路径（传入 path 参数时返回）"`
+	PNGBase64 string `json:"pngBase64,omitempty" jsonschema:"PNG 文件内容的 base64 编码（未传 path 时返回）"`
 	Size      int    `json:"size" jsonschema:"实际渲染的像素尺寸"`
 }
 
@@ -244,11 +248,64 @@ func exportIconPNG(ds *dataset.Dataset) func(context.Context, *mcp.CallToolReque
 		if err != nil {
 			return errorResult(err.Error()), exportIconPNGResult{}, nil
 		}
+		if in.Path != "" {
+			path, err := writePNG(png, in.Path, in.Set, in.Name, size)
+			if err != nil {
+				return errorResult(fmt.Sprintf("导出 PNG 失败: %v", err)), exportIconPNGResult{}, nil
+			}
+			return nil, exportIconPNGResult{Path: path, Size: size}, nil
+		}
 		return nil, exportIconPNGResult{
 			PNGBase64: base64.StdEncoding.EncodeToString(png),
 			Size:      size,
 		}, nil
 	}
+}
+
+// writePNG writes png to the target path. A directory (existing, or ending
+// with a path separator) gets the file named set_name_size.png; a path
+// without extension gets ".png" appended. Missing parent directories are
+// created. It returns the absolute path of the written file.
+func writePNG(png []byte, path, set, name string, size int) (string, error) {
+	isDir := func() bool {
+		if fi, err := os.Stat(path); err == nil {
+			return fi.IsDir()
+		}
+		return strings.HasSuffix(path, string(filepath.Separator)) || strings.HasSuffix(path, "/") || strings.HasSuffix(path, `\`)
+	}()
+	if isDir {
+		if err := os.MkdirAll(path, 0o755); err != nil {
+			return "", err
+		}
+		path = filepath.Join(path, pngFileName(set, name, size))
+	} else if filepath.Ext(path) == "" {
+		path += ".png"
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(path, png, 0o644); err != nil {
+		return "", err
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	return path, nil
+}
+
+// pngFileName derives "set_name_size.png" for directory-target exports,
+// replacing characters unsafe in file names with underscores.
+func pngFileName(set, name string, size int) string {
+	safe := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+				return r
+			}
+			return '_'
+		}, s)
+	}
+	return fmt.Sprintf("%s_%s_%d.png", safe(set), safe(name), size)
 }
 
 func errorResult(text string) *mcp.CallToolResult {
